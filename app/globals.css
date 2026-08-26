@@ -1,0 +1,265 @@
+@import "tailwindcss";
+
+/* ============================================================
+   DESIGN TOKENS — sampled from the approved sample UI
+   Spacing follows a strict 8px system; 4px is reserved for
+   icon-to-label gaps inside a single control.
+   ============================================================ */
+@theme {
+  /* Brand */
+  --color-brand-50: #eef4ff;
+  --color-brand-100: #dbe7ff;
+  --color-brand-200: #bed3ff;
+  --color-brand-300: #93b4ff;
+  --color-brand-400: #5b8bfa;
+  --color-brand-500: #2f6ef0;
+  --color-brand-600: #1b5fe0;
+  --color-brand-700: #1748b0;
+  --color-brand-800: #163c8c;
+  --color-brand-900: #16346f;
+
+  /* Ink (text) */
+  --color-ink-900: #101828;
+  --color-ink-800: #1d2939;
+  --color-ink-700: #344054;
+  --color-ink-600: #475467;
+  --color-ink-500: #667085;
+  --color-ink-400: #98a2b3;
+  --color-ink-300: #d0d5dd;
+
+  /* Structure */
+  --color-line: #e4e7ec;
+  --color-line-soft: #eff1f5;
+  --color-canvas: #f6f8fc;
+  --color-surface: #ffffff;
+
+  /* Status */
+  --color-success-bg: #dcfce7;
+  --color-success-fg: #15803d;
+  --color-success-line: #a7f3c4;
+  --color-warn-bg: #fef3c7;
+  --color-warn-fg: #b45309;
+  --color-danger: #dc2626;
+  --color-danger-soft: #fee2e2;
+  --color-danger-line: #fecaca;
+  --color-accent-red: #e23a2e;
+
+  /* Type */
+  --font-display: var(--font-poppins), "Segoe UI", system-ui, sans-serif;
+  --font-sans: var(--font-inter), "Segoe UI", system-ui, sans-serif;
+
+  /* Radius */
+  --radius-control: 6px;
+  --radius-card: 8px;
+  --radius-panel: 12px;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-raised: 0 4px 8px -2px rgba(16, 24, 40, 0.08), 0 2px 4px -2px rgba(16, 24, 40, 0.04);
+  --shadow-pop: 0 12px 24px -6px rgba(16, 24, 40, 0.14), 0 4px 8px -4px rgba(16, 24, 40, 0.06);
+  --shadow-drag: 0 20px 32px -8px rgba(16, 24, 40, 0.22), 0 4px 8px -4px rgba(16, 24, 40, 0.08);
+
+  /* Motion — three speeds only, one curve */
+  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+
+  /* Keyframes */
+  --animate-rise: rise var(--dur-slow) var(--ease-out-soft) both;
+  --animate-pop: pop var(--dur-base) var(--ease-out-soft) both;
+  --animate-fade: fade var(--dur-base) var(--ease-out-soft) both;
+  --animate-slide-up: slide-up var(--dur-slow) var(--ease-out-soft) both;
+  --animate-echo: echo 1100ms var(--ease-out-soft) both;
+  --animate-rail: rail 1100ms var(--ease-out-soft) both;
+  --animate-shimmer: shimmer 1400ms linear infinite;
+  --animate-breathe: breathe 2400ms var(--ease-out-soft) infinite;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes pop {
+  0%   { opacity: 0; transform: scale(0.82); }
+  60%  { opacity: 1; transform: scale(1.04); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes fade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(12px) scale(0.98); }
+  to   { opacity: 1; transform: none; }
+}
+/* SIGNATURE: the preview echoes the section you just edited */
+@keyframes echo {
+  0%   { background-color: color-mix(in srgb, var(--color-brand-600) 12%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes rail {
+  0%   { opacity: 1; transform: scaleY(1); }
+  100% { opacity: 0; transform: scaleY(1); }
+}
+@keyframes shimmer {
+  from { background-position: 0 0; }
+  to   { background-position: 32px 0; }
+}
+@keyframes breathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.45; transform: scale(0.82); }
+}
+
+/* ============================================================
+   BASE
+   ============================================================ */
+@layer base {
+  * { border-color: var(--color-line); }
+
+  html { -webkit-tap-highlight-color: transparent; }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink-700);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4, h5, th {
+    font-family: var(--font-display);
+    color: var(--color-ink-900);
+    letter-spacing: -0.01em;
+  }
+
+  /* Visible, never-removed focus ring */
+  :focus-visible {
+    outline: 2px solid var(--color-brand-600);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  ::selection {
+    background: var(--color-brand-100);
+    color: var(--color-brand-900);
+  }
+
+  ::placeholder { color: var(--color-ink-400); }
+
+  /* Scrollbars sized to the 8px system */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-ink-300);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--color-ink-400); }
+}
+
+/* ============================================================
+   UTILITIES
+   ============================================================ */
+@utility drag-rail {
+  /* The drop indicator: an animated dashed rail */
+  background-image: repeating-linear-gradient(
+    90deg,
+    var(--color-brand-400) 0 8px,
+    transparent 8px 16px
+  );
+  background-size: 32px 2px;
+  background-repeat: repeat-x;
+  animation: var(--animate-shimmer);
+}
+
+@utility press {
+  transition: transform var(--dur-fast) var(--ease-out-soft),
+              background-color var(--dur-fast) var(--ease-out-soft),
+              border-color var(--dur-fast) var(--ease-out-soft),
+              box-shadow var(--dur-fast) var(--ease-out-soft),
+              color var(--dur-fast) var(--ease-out-soft);
+  &:active:not(:disabled) { transform: scale(0.97); }
+}
+
+@utility stagger-rows {
+  & > * { animation: var(--animate-rise); }
+  & > *:nth-child(1)  { animation-delay: 0ms; }
+  & > *:nth-child(2)  { animation-delay: 24ms; }
+  & > *:nth-child(3)  { animation-delay: 48ms; }
+  & > *:nth-child(4)  { animation-delay: 72ms; }
+  & > *:nth-child(5)  { animation-delay: 96ms; }
+  & > *:nth-child(6)  { animation-delay: 120ms; }
+  & > *:nth-child(7)  { animation-delay: 144ms; }
+  & > *:nth-child(8)  { animation-delay: 168ms; }
+  & > *:nth-child(9)  { animation-delay: 192ms; }
+  & > *:nth-child(n+10) { animation-delay: 216ms; }
+}
+
+/* The resume document body.
+
+   Word gives paragraphs no bottom margin by default and lists a modest
+   hanging indent. The browser does the opposite, so reset both here —
+   otherwise the on-screen preview drifts from the generated .docx. */
+@utility doc-body {
+  /* The global base layer styles h1-h5 and th with the display face and
+     ink-900. Inside a document that would render the label column in
+     Poppins instead of the template's Times New Roman, so hand every
+     heading and header cell back to the container. */
+  & th,
+  & h1,
+  & h2,
+  & h3,
+  & h4,
+  & h5,
+  & h6 {
+    font-family: inherit;
+    color: inherit;
+    letter-spacing: normal;
+  }
+
+  & p {
+    margin: 0;
+  }
+  & ul {
+    margin: 0;
+    list-style-position: outside;
+  }
+  & li {
+    margin: 0;
+  }
+  & strong {
+    font-weight: 700;
+  }
+  & table {
+    background: #ffffff;
+  }
+}
+
+/* ============================================================
+   REDUCED MOTION — honour the OS setting completely
+   ============================================================ */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ============================================================
+   PRINT — the view page must print as a clean document
+   ============================================================ */
+@media print {
+  .no-print { display: none !important; }
+  body { background: #fff; }
+  .print-page {
+    box-shadow: none !important;
+    border: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+  }
+}
