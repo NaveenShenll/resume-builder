@@ -1,0 +1,4 @@
+# Minimal Supabase CLI config — enough for `supabase link` and `supabase db push`
+# to target the right project. Run `supabase init` if you ever want the full
+# file with local-development settings.
+project_id = "acyzdbjijsqamdzkijjf"

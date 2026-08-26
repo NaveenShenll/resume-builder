@@ -1,9 +1,11 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -23,19 +25,73 @@ import type {
   Toast,
 } from "./types";
 import { DEFAULT_SECTIONS } from "./types";
-import { createInitialState } from "./seed";
 import { normalizeKey, toISODate, uid } from "./utils";
+import { describeError } from "./services/errors";
+import { supabaseBrowser } from "./supabase/client";
+import { isSupabaseConfigured } from "./supabase/env";
+import {
+  deleteProjectMasterRow,
+  deleteResponsibilityGroupRow,
+  deleteSkillRow,
+  loadMasters,
+  saveTemplateSet,
+  setActiveTemplate,
+  upsertClient,
+  upsertProjectMaster,
+  upsertResponsibilityGroup,
+  upsertSkill,
+  upsertSummaryMaster,
+  uploadTemplateFile,
+} from "./services/masterService";
+import {
+  deleteResumeRecord,
+  getResumeById,
+  listResumes,
+  saveResumeRecord,
+} from "./services/resumeService";
 
 /* ============================================================
-   In-memory store. Deliberately NOT persisted — a browser
-   refresh resets everything back to the seeded baseline.
+   Application store, backed by Supabase Postgres.
+
+   Reads: everything is loaded once on mount. The list screen
+   filters/sorts in memory and the masters screens count usage
+   across all resumes, so the whole working set is held locally —
+   the same shape the UI was already written against.
+
+   Writes: the local state is updated immediately (the UI stays
+   instant) and the same change is sent to Postgres. If the
+   database rejects it, the user is told and the local state is
+   re-synced from the database, so the screen never keeps a change
+   that did not actually land.
    ============================================================ */
 
+const EMPTY_STATE: StoreState = {
+  employees: [],
+  clients: [],
+  skills: [],
+  projects: [],
+  summaries: [],
+  responsibilityGroups: [],
+  templates: [],
+  resumes: [],
+  toasts: [],
+};
+
+export type LoadStatus = "loading" | "ready" | "error";
+
 interface StoreApi extends StoreState {
+  /* Connection / load state */
+  status: LoadStatus;
+  loadError: string | null;
+  reload: () => Promise<void>;
+
   /* Resumes */
   getResume: (id: ID) => Resume | undefined;
-  createResume: (draft: Partial<Resume> & { employeeId: ID; clientId: ID }) => Resume;
-  saveResume: (resume: Resume) => void;
+  /** Fetches one resume straight from the database (for ids this tab has
+      not loaded yet) and merges it into local state. */
+  fetchResume: (id: ID) => Promise<Resume | null>;
+  /** Create-or-update, awaited, so the caller can report a real result. */
+  persistResume: (resume: Resume) => Promise<Resume>;
   deleteResume: (id: ID) => void;
   duplicateResume: (id: ID) => Resume | null;
 
@@ -64,6 +120,8 @@ interface StoreApi extends StoreState {
     fileName: string;
     fileSize: number;
     layout: ResumeTemplate["layout"];
+    /** The picked DOCX. Uploaded to Storage; the row keeps the reference. */
+    file?: File | null;
   }) => ResumeTemplate;
   activateTemplate: (id: ID) => void;
   activeTemplate: () => ResumeTemplate;
@@ -79,7 +137,10 @@ interface StoreApi extends StoreState {
 const StoreContext = createContext<StoreApi | null>(null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<StoreState>(createInitialState);
+  const router = useRouter();
+  const [state, setState] = useState<StoreState>(EMPTY_STATE);
+  const [status, setStatus] = useState<LoadStatus>("loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
   const toastTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const dismissToast = useCallback((id: ID) => {
@@ -101,10 +162,114 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [dismissToast],
   );
 
+  /* ---------------- load ---------------- */
+
+  /* Retries the transient failures rather than dropping the whole app onto an
+     error screen: a cold network, a 5xx from the gateway, or a token whose
+     issued-at is a second ahead of the API's clock all clear on their own. */
+  const reload = useCallback(async () => {
+    const ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+      try {
+        const [masters, resumes] = await Promise.all([loadMasters(), listResumes()]);
+        setState((s) => ({ ...masters, resumes, toasts: s.toasts }));
+        setLoadError(null);
+        setStatus("ready");
+        return;
+      } catch (error) {
+        const described = describeError(error, "Load data");
+        if (described.transient && attempt < ATTEMPTS) {
+          console.warn(`[store] load attempt ${attempt} failed, retrying:`, described.detail);
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+          continue;
+        }
+        console.error("[store] load failed:", error);
+        setLoadError(`${described.title} — ${described.detail}`);
+        setStatus("error");
+        if (described.authExpired) router.replace("/login");
+        return;
+      }
+    }
+  }, [router]);
+
+  /* The dataset belongs to signed-in staff, so the first fetch waits for a
+     session. Without one the middleware is already redirecting to /login and
+     a fetch would only come back empty (RLS denies the anon role). */
+  const loadedOnce = useRef(false);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoadError(
+        "Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and " +
+          "NEXT_PUBLIC_SUPABASE_ANON_KEY to .env.local and restart the dev server.",
+      );
+      setStatus("error");
+      return;
+    }
+
+    const db = supabaseBrowser();
+    // onAuthStateChange fires INITIAL_SESSION on subscribe, so this covers
+    // both "already signed in" and "signs in later" without a second call.
+    const { data: sub } = db.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT") {
+        loadedOnce.current = false;
+        setState((s) => ({ ...EMPTY_STATE, toasts: s.toasts }));
+        setStatus("loading");
+        return;
+      }
+      if (session && !loadedOnce.current) {
+        loadedOnce.current = true;
+        void reload();
+      }
+    });
+
+    return () => sub.subscription.unsubscribe();
+  }, [reload]);
+
+  /* ---------------- write plumbing ---------------- */
+
+  /** Reports a rejected write and pulls the truth back from Postgres, so a
+      change the database refused never stays on screen. */
+  const onWriteFailure = useCallback(
+    (error: unknown, action: string) => {
+      const described = describeError(error, action);
+      notify("danger", described.title, described.detail);
+      if (described.authExpired) {
+        router.replace("/login");
+        return;
+      }
+      void reload();
+    },
+    [notify, reload, router],
+  );
+
+  /** Fire-and-forget write: the UI has already moved on optimistically. */
+  const push = useCallback(
+    (action: string, run: () => Promise<unknown>) => {
+      run().catch((error: unknown) => onWriteFailure(error, action));
+    },
+    [onWriteFailure],
+  );
+
+  /* ---------------- resumes ---------------- */
+
   const getResume = useCallback(
     (id: ID) => state.resumes.find((r) => r.id === id),
     [state.resumes],
   );
+
+  const fetchResume = useCallback(async (id: ID): Promise<Resume | null> => {
+    const found = await getResumeById(id);
+    if (found) {
+      setState((s) => ({
+        ...s,
+        resumes: s.resumes.some((r) => r.id === found.id)
+          ? s.resumes.map((r) => (r.id === found.id ? found : r))
+          : [found, ...s.resumes],
+      }));
+    }
+    return found;
+  }, []);
 
   const activeTemplate = useCallback((): ResumeTemplate => {
     const active = state.templates.find((t) => t.status === "Active");
@@ -112,77 +277,65 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return active ?? state.templates[state.templates.length - 1]!;
   }, [state.templates]);
 
-  const createResume = useCallback(
-    (draft: Partial<Resume> & { employeeId: ID; clientId: ID }): Resume => {
-      const employee = state.employees.find((e) => e.id === draft.employeeId);
-      const template = state.templates.find((t) => t.status === "Active") ?? state.templates[0]!;
-      const now = new Date().toISOString();
-      const resume: Resume = {
-        id: uid("rs"),
-        employeeId: draft.employeeId,
-        clientId: draft.clientId,
-        // Snapshot the employee — later master edits must not leak in.
-        employeeName: draft.employeeName ?? employee?.name ?? "",
-        employeeCode: draft.employeeCode ?? employee?.code ?? "",
-        qualification: draft.qualification ?? employee?.qualification ?? "",
-        designation: draft.designation ?? employee?.designation ?? "",
-        experienceYears: draft.experienceYears ?? employee?.totalExperienceYears ?? 0,
-        experienceMonths: draft.experienceMonths ?? employee?.totalExperienceMonths ?? 0,
-        experienceLabel: draft.experienceLabel ?? "",
-        status: draft.status ?? "Draft",
-        submissionDate: draft.submissionDate ?? null,
-        templateId: draft.templateId ?? template.id,
-        templateVersion: draft.templateVersion ?? template.version,
-        summaryBlocks: draft.summaryBlocks ?? [],
-        skillGroups: draft.skillGroups ?? [],
-        experience: draft.experience ?? [],
-        projects: draft.projects ?? [],
-        education: draft.education ?? employee?.education ?? "",
-        certifications: draft.certifications ?? [...(employee?.certifications ?? [])],
-        sections: draft.sections ?? DEFAULT_SECTIONS.map((s) => ({ ...s })),
-        createdAt: now,
-        updatedAt: now,
-      };
-      setState((s) => ({ ...s, resumes: [resume, ...s.resumes] }));
-      return resume;
-    },
-    [state.employees, state.templates],
-  );
-
-  const saveResume = useCallback((resume: Resume) => {
-    const stamped: Resume = { ...resume, updatedAt: new Date().toISOString() };
-    setState((s) => {
-      const exists = s.resumes.some((r) => r.id === stamped.id);
-      return {
-        ...s,
-        resumes: exists
-          ? s.resumes.map((r) => (r.id === stamped.id ? stamped : r))
-          : [stamped, ...s.resumes],
-      };
-    });
+  /** Awaited create-or-update. Throws on failure so the editor can show
+      "Save failed / Retry" instead of pretending the save worked. */
+  const persistResume = useCallback(async (resume: Resume): Promise<Resume> => {
+    const saved = await saveResumeRecord(resume);
+    setState((s) => ({
+      ...s,
+      resumes: s.resumes.some((r) => r.id === saved.id)
+        ? s.resumes.map((r) => (r.id === saved.id ? saved : r))
+        : [saved, ...s.resumes],
+    }));
+    return saved;
   }, []);
 
   /** Deletes only the resume. Employees, skills, projects and templates are untouched. */
-  const deleteResume = useCallback((id: ID) => {
-    setState((s) => ({ ...s, resumes: s.resumes.filter((r) => r.id !== id) }));
-  }, []);
+  const deleteResume = useCallback(
+    (id: ID) => {
+      setState((s) => ({ ...s, resumes: s.resumes.filter((r) => r.id !== id) }));
+      push("Delete resume", () => deleteResumeRecord(id));
+    },
+    [push],
+  );
 
-  const duplicateResume = useCallback((id: ID) => {
-    let duplicated: Resume | null = null;
-    setState((s) => {
-      const original = s.resumes.find((r) => r.id === id);
-      if (!original) return s;
-      duplicated = {
+  const duplicateResume = useCallback(
+    (id: ID) => {
+      const original = state.resumes.find((r) => r.id === id);
+      if (!original) return null;
+      const now = new Date().toISOString();
+      // Every nested id is a primary key in Postgres, so a copy needs its
+      // own ids throughout — sharing them would collide on save.
+      const copy: Resume = {
         ...original,
         id: uid("rs"),
         status: "Draft",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        summaryBlocks: original.summaryBlocks.map((b) => ({ ...b, id: uid("rsb") })),
+        skillGroups: original.skillGroups.map((g) => ({
+          ...g,
+          id: uid("rsg"),
+          skills: [...g.skills],
+        })),
+        experience: original.experience.map((e) => ({ ...e, id: uid("rex") })),
+        projects: original.projects.map((p) => ({
+          ...p,
+          id: uid("rp"),
+          technologies: [...p.technologies],
+          responsibilities: p.responsibilities.map((r) => ({ ...r, id: uid("rr") })),
+        })),
+        certifications: [...original.certifications],
+        sections: original.sections.map((s) => ({ ...s })),
+        createdAt: now,
+        updatedAt: now,
       };
-      return { ...s, resumes: [duplicated, ...s.resumes] };
-    });
-    return duplicated;
-  }, []);
+      setState((s) => ({ ...s, resumes: [copy, ...s.resumes] }));
+      push("Duplicate resume", () => saveResumeRecord(copy));
+      return copy;
+    },
+    [state.resumes, push],
+  );
+
+  /* ---------------- skills ---------------- */
 
   const createSkill = useCallback(
     (name: string, category: string) => {
@@ -198,80 +351,152 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         createdAt: new Date().toISOString(),
       };
       setState((s) => ({ ...s, skills: [...s.skills, skill] }));
+      push("Create skill", () => upsertSkill(skill));
       return { skill, created: true };
     },
-    [state.skills],
+    [state.skills, push],
   );
 
-  const createSummary = useCallback((label: string, role: string, bullets: string[]) => {
-    const summary: SummaryMaster = {
-      id: uid("sm"),
-      label: label.trim(),
-      role: role.trim(),
-      bullets: bullets.map((b) => b.trim()).filter(Boolean),
-    };
-    setState((s) => ({ ...s, summaries: [...s.summaries, summary] }));
-    return summary;
-  }, []);
+  const deleteSkill = useCallback(
+    (id: ID) => {
+      setState((s) => ({ ...s, skills: s.skills.filter((sk) => sk.id !== id) }));
+      push("Delete skill", () => deleteSkillRow(id));
+    },
+    [push],
+  );
 
-  const createProject = useCallback((project: Omit<ProjectMaster, "id">) => {
-    const created: ProjectMaster = { ...project, id: uid("pj") };
-    setState((s) => ({ ...s, projects: [...s.projects, created] }));
-    return created;
-  }, []);
+  const updateSkill = useCallback(
+    (id: ID, patch: Partial<Pick<Skill, "name" | "category">>) => {
+      let updated: Skill | undefined;
+      setState((s) => {
+        const skills = s.skills.map((sk) => {
+          if (sk.id !== id) return sk;
+          updated = { ...sk, ...patch };
+          return updated;
+        });
+        return { ...s, skills };
+      });
+      if (updated) {
+        const row = updated;
+        push("Update skill", () => upsertSkill(row));
+      }
+    },
+    [push],
+  );
 
-  const createClient = useCallback((name: string, industry: string) => {
-    const client: Client = { id: uid("cl"), name: name.trim(), industry: industry.trim() };
-    setState((s) => ({ ...s, clients: [...s.clients, client] }));
-    return client;
-  }, []);
+  /* ---------------- summaries / clients ---------------- */
 
-  const deleteSkill = useCallback((id: ID) => {
-    setState((s) => ({ ...s, skills: s.skills.filter((sk) => sk.id !== id) }));
-  }, []);
+  const createSummary = useCallback(
+    (label: string, role: string, bullets: string[]) => {
+      const summary: SummaryMaster = {
+        id: uid("sm"),
+        label: label.trim(),
+        role: role.trim(),
+        bullets: bullets.map((b) => b.trim()).filter(Boolean),
+      };
+      setState((s) => ({ ...s, summaries: [...s.summaries, summary] }));
+      push("Create summary", () => upsertSummaryMaster(summary));
+      return summary;
+    },
+    [push],
+  );
 
-  const updateSkill = useCallback((id: ID, patch: Partial<Pick<Skill, "name" | "category">>) => {
-    setState((s) => ({
-      ...s,
-      skills: s.skills.map((sk) => (sk.id === id ? { ...sk, ...patch } : sk)),
-    }));
-  }, []);
+  const createClient = useCallback(
+    (name: string, industry: string) => {
+      const client: Client = { id: uid("cl"), name: name.trim(), industry: industry.trim() };
+      setState((s) => ({ ...s, clients: [...s.clients, client] }));
+      push("Create client", () => upsertClient(client));
+      return client;
+    },
+    [push],
+  );
 
-  const updateProject = useCallback((id: ID, patch: Partial<Omit<ProjectMaster, "id">>) => {
-    setState((s) => ({
-      ...s,
-      projects: s.projects.map((p) => (p.id === id ? { ...p, ...patch } : p)),
-    }));
-  }, []);
+  /* ---------------- project masters ---------------- */
 
-  const deleteProject = useCallback((id: ID) => {
-    setState((s) => ({ ...s, projects: s.projects.filter((p) => p.id !== id) }));
-  }, []);
+  const createProject = useCallback(
+    (project: Omit<ProjectMaster, "id">) => {
+      const created: ProjectMaster = { ...project, id: uid("pj") };
+      setState((s) => ({ ...s, projects: [...s.projects, created] }));
+      push("Create project", () => upsertProjectMaster(created));
+      return created;
+    },
+    [push],
+  );
 
-  const createResponsibilityGroup = useCallback((title: string) => {
-    const group: ResponsibilityGroup = { id: uid("rg"), title: title.trim(), responsibilities: [] };
-    setState((s) => ({ ...s, responsibilityGroups: [...s.responsibilityGroups, group] }));
-    return group;
-  }, []);
+  const updateProject = useCallback(
+    (id: ID, patch: Partial<Omit<ProjectMaster, "id">>) => {
+      let updated: ProjectMaster | undefined;
+      setState((s) => {
+        const projects = s.projects.map((p) => {
+          if (p.id !== id) return p;
+          updated = { ...p, ...patch };
+          return updated;
+        });
+        return { ...s, projects };
+      });
+      if (updated) {
+        const row = updated;
+        push("Update project", () => upsertProjectMaster(row));
+      }
+    },
+    [push],
+  );
+
+  const deleteProject = useCallback(
+    (id: ID) => {
+      setState((s) => ({ ...s, projects: s.projects.filter((p) => p.id !== id) }));
+      push("Delete project", () => deleteProjectMasterRow(id));
+    },
+    [push],
+  );
+
+  /* ---------------- responsibility groups ---------------- */
+
+  const createResponsibilityGroup = useCallback(
+    (title: string) => {
+      const group: ResponsibilityGroup = {
+        id: uid("rg"),
+        title: title.trim(),
+        responsibilities: [],
+      };
+      setState((s) => ({ ...s, responsibilityGroups: [...s.responsibilityGroups, group] }));
+      push("Create responsibility group", () => upsertResponsibilityGroup(group));
+      return group;
+    },
+    [push],
+  );
 
   const updateResponsibilityGroup = useCallback(
     (id: ID, patch: Partial<Omit<ResponsibilityGroup, "id">>) => {
-      setState((s) => ({
-        ...s,
-        responsibilityGroups: s.responsibilityGroups.map((g) =>
-          g.id === id ? { ...g, ...patch } : g,
-        ),
-      }));
+      let updated: ResponsibilityGroup | undefined;
+      setState((s) => {
+        const responsibilityGroups = s.responsibilityGroups.map((g) => {
+          if (g.id !== id) return g;
+          updated = { ...g, ...patch };
+          return updated;
+        });
+        return { ...s, responsibilityGroups };
+      });
+      if (updated) {
+        const row = updated;
+        push("Update responsibility group", () => upsertResponsibilityGroup(row));
+      }
     },
-    [],
+    [push],
   );
 
-  const deleteResponsibilityGroup = useCallback((id: ID) => {
-    setState((s) => ({
-      ...s,
-      responsibilityGroups: s.responsibilityGroups.filter((g) => g.id !== id),
-    }));
-  }, []);
+  const deleteResponsibilityGroup = useCallback(
+    (id: ID) => {
+      setState((s) => ({
+        ...s,
+        responsibilityGroups: s.responsibilityGroups.filter((g) => g.id !== id),
+      }));
+      push("Delete responsibility group", () => deleteResponsibilityGroupRow(id));
+    },
+    [push],
+  );
+
+  /* ---------------- templates ---------------- */
 
   /** Uploading an existing template name creates the next version and
       activates it; the previous version is retained, not overwritten. */
@@ -281,6 +506,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       fileName: string;
       fileSize: number;
       layout: ResumeTemplate["layout"];
+      file?: File | null;
     }) => {
       const now = new Date().toISOString();
       const siblings = state.templates.filter(
@@ -299,40 +525,68 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      setState((s) => {
-        const previousActive = siblings
-          .slice()
-          .sort((a, b) => b.version - a.version)
-          .find(() => true);
-        return {
-          ...s,
-          templates: [
-            ...s.templates.map((t) => ({
-              ...t,
-              // Only one template may be active at a time.
-              status: "Inactive" as const,
-              supersededBy:
-                previousActive && t.id === previousActive.id ? created.id : t.supersededBy,
-            })),
-            created,
-          ],
-        };
+
+      const previousActive = siblings
+        .slice()
+        .sort((a, b) => b.version - a.version)
+        .find(() => true);
+
+      const others = state.templates.map((t) => ({
+        ...t,
+        // Only one template may be active at a time.
+        status: "Inactive" as const,
+        supersededBy: previousActive && t.id === previousActive.id ? created.id : t.supersededBy,
+      }));
+
+      setState((s) => ({
+        ...s,
+        templates: [
+          ...s.templates.map((t) => {
+            const patched = others.find((o) => o.id === t.id);
+            return patched ?? t;
+          }),
+          created,
+        ],
+      }));
+
+      push("Upload template", async () => {
+        // Storage first, so the row records the path in one write. A failed
+        // upload must not lose the template, so it degrades to "no file".
+        let storagePath: string | null = null;
+        try {
+          storagePath = await uploadTemplateFile(created.id, input.file ?? null);
+        } catch (error) {
+          console.error("[store] template file upload failed:", error);
+          notify(
+            "info",
+            "Template saved without its file",
+            "The layout is recorded, but the source document could not be uploaded.",
+          );
+        }
+        await saveTemplateSet({ created, storagePath, others });
       });
+
       return created;
     },
-    [state.templates],
+    [state.templates, push, notify],
   );
 
-  const activateTemplate = useCallback((id: ID) => {
-    setState((s) => ({
-      ...s,
-      templates: s.templates.map((t) => ({
-        ...t,
-        status: t.id === id ? "Active" : "Inactive",
-        updatedAt: t.id === id ? new Date().toISOString() : t.updatedAt,
-      })),
-    }));
-  }, []);
+  const activateTemplate = useCallback(
+    (id: ID) => {
+      setState((s) => ({
+        ...s,
+        templates: s.templates.map((t) => ({
+          ...t,
+          status: t.id === id ? "Active" : "Inactive",
+          updatedAt: t.id === id ? new Date().toISOString() : t.updatedAt,
+        })),
+      }));
+      push("Activate template", () => setActiveTemplate(id));
+    },
+    [push],
+  );
+
+  /* ---------------- master -> resume cloning ---------------- */
 
   /** Deep-clones a master project into a resume-local copy.
       Editing the result can never reach back to the master record. */
@@ -357,9 +611,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const api = useMemo<StoreApi>(
     () => ({
       ...state,
+      status,
+      loadError,
+      reload,
       getResume,
-      createResume,
-      saveResume,
+      fetchResume,
+      persistResume,
       deleteResume,
       duplicateResume,
       createSkill,
@@ -382,9 +639,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }),
     [
       state,
+      status,
+      loadError,
+      reload,
       getResume,
-      createResume,
-      saveResume,
+      fetchResume,
+      persistResume,
       deleteResume,
       duplicateResume,
       createSkill,

@@ -5,6 +5,9 @@ import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cx } from "@/lib/utils";
 import { useStore } from "@/lib/store";
+import { useSessionUser } from "@/lib/supabase/useSession";
+import { supabaseBrowser } from "@/lib/supabase/client";
+import { DataGate } from "./DataGate";
 import {
   BrandMark,
   IconBell,
@@ -60,6 +63,17 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // The sign-in screen stands on its own: no navigation into a database the
+  // visitor cannot read yet.
+  if (pathname === "/login") {
+    return (
+      <>
+        <main className="min-h-screen">{children}</main>
+        <ToastStack />
+      </>
+    );
+  }
+
   return (
     <div className="flex min-h-screen">
       <Sidebar
@@ -69,7 +83,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       />
       <div className="flex min-w-0 flex-1 flex-col md:pl-[88px]">
         <Topbar />
-        <main className="min-w-0 flex-1">{children}</main>
+        <main className="min-w-0 flex-1">
+          <DataGate>{children}</DataGate>
+        </main>
       </div>
       <ToastStack />
     </div>
@@ -274,23 +290,106 @@ function Topbar() {
           <IconMail size={18} />
         </button>
         <div className="mx-1 h-6 w-px bg-line" />
-        <button
-          type="button"
-          className="press flex items-center gap-2 rounded-full py-1 pl-1 pr-2 hover:bg-line-soft"
-        >
-          <span className="flex size-8 items-center justify-center rounded-full bg-brand-100 font-display text-xs font-semibold text-brand-700">
-            MH
-          </span>
-          <span className="hidden text-left sm:block">
-            <span className="block font-display text-[13px] font-semibold leading-tight text-ink-900">
-              Malcolm Hunt
-            </span>
-            <span className="block text-[11px] leading-tight text-ink-500">HR Manager</span>
-          </span>
-          <IconChevronDown size={14} className="text-ink-500" />
-        </button>
+        <AccountMenu />
       </div>
     </header>
+  );
+}
+
+/* The signed-in user, and the only way out of the app. */
+function AccountMenu() {
+  const { user } = useSessionUser();
+  const [open, setOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const email = user?.email ?? "";
+  const label = user?.name ?? "Signed out";
+  const role = user?.role || "Shared workspace";
+  // Initials from the recorded name, so the badge reads like a person.
+  const badge =
+    label
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0])
+      .join("")
+      .toUpperCase() || "--";
+
+  async function signOut() {
+    setSigningOut(true);
+    try {
+      await supabaseBrowser().auth.signOut();
+    } finally {
+      // A full navigation, so no stale data survives in memory.
+      window.location.assign("/login");
+    }
+  }
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="press flex items-center gap-2 rounded-full py-1 pl-1 pr-2 hover:bg-line-soft"
+      >
+        <span className="flex size-8 items-center justify-center rounded-full bg-brand-100 font-display text-xs font-semibold text-brand-700">
+          {badge}
+        </span>
+        <span className="hidden max-w-[160px] text-left sm:block">
+          <span className="block truncate font-display text-[13px] font-semibold leading-tight text-ink-900">
+            {label}
+          </span>
+          <span className="block truncate text-[11px] leading-tight text-ink-500">
+            {user ? role : "Not signed in"}
+          </span>
+        </span>
+        <IconChevronDown size={14} className="text-ink-500" />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          className="animate-fade absolute right-0 top-11 z-50 w-60 overflow-hidden rounded-[8px] border border-line bg-white shadow-[0_12px_28px_rgba(16,24,40,0.14)]"
+        >
+          <div className="border-b border-line px-3 py-2.5">
+            <p className="truncate font-display text-[13px] font-semibold text-ink-900">
+              {email || "Not signed in"}
+            </p>
+            <p className="mt-0.5 text-[11px] text-ink-500">
+              Signed in to the shared Supabase workspace
+            </p>
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={signingOut}
+            onClick={() => void signOut()}
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink-700 hover:bg-line-soft hover:text-ink-900 disabled:opacity-60"
+          >
+            {signingOut ? "Signing out…" : "Sign out"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -405,7 +504,8 @@ export function MemoryNotice({ className }: { className?: string }) {
       )}
     >
       <IconInfo size={13} className="shrink-0 text-ink-400" />
-      Prototype data is held in memory — refreshing the page restores the sample set.
+      Saved to the shared Supabase database — changes stay after a refresh and are
+      visible to the whole team.
     </p>
   );
 }

@@ -5,3 +5,14 @@ out
 next-env.d.ts
 tests/screenshots
 *.tmp.mjs
+
+.vercel
+
+# Secrets - never commit
+.env
+.env.local
+.env*.local
+
+# Supabase CLI local state
+supabase/.temp
+supabase/.branches

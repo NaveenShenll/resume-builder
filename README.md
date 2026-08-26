@@ -4,24 +4,42 @@ A recruiter takes an existing employee, tailors that profile for one client's
 requirement, and downloads a professional resume — without retyping or
 formatting anything.
 
-Front end only. No backend, no API layer, no database. Every record lives in
-React state for the session, so **refreshing the page restores the sample
-data**.
+Backed by **Supabase (PostgreSQL)**. Sign in, and every employee, client,
+skill, project, summary, template and resume is read from and written to the
+database — changes survive a refresh and are shared by the whole team. See
+[`supabase/README.md`](supabase/README.md) for the schema and the security
+model.
 
 ## Running it
 
 ```bash
 npm install
-npm run dev          # http://localhost:3000
+cp .env.local.example .env.local   # then fill in the three Supabase values
+npm run dev                        # http://localhost:3000
 ```
+
+Sign in at `/login`. When `NEXT_PUBLIC_DEMO_EMAIL` and
+`NEXT_PUBLIC_DEMO_PASSWORD` are set, that screen shows and pre-fills the
+workspace credentials, so signing in is one click. While the database is empty the app offers
+**Load starter data**, which seeds the sample master records from `lib/seed.ts`.
 
 Other scripts:
 
 ```bash
-npm run build        # production build
-npm run typecheck    # tsc --noEmit
-npm run verify:ui    # Playwright walk-through of the whole flow (dev server must be running)
+npm run build             # production build
+npm run typecheck         # tsc --noEmit
+npm run verify:ui         # Playwright walk-through of the whole flow (dev server must be running)
+npm run verify:supabase   # end-to-end persistence test, asserted against PostgreSQL itself
 ```
+
+`verify:supabase` needs credentials for a test account:
+
+```bash
+TEST_EMAIL=<workspace email> TEST_PASSWORD=<workspace password> npm run verify:supabase
+```
+
+It creates and deletes real rows, so keep it pointed at a local or staging
+database — never production.
 
 `npm run verify:ui` drives a real browser through every screen, asserts the
 behaviour below, and writes screenshots to `tests/screenshots/`. Point it
@@ -30,7 +48,12 @@ elsewhere with `BASE_URL=http://localhost:3210 npm run verify:ui`.
 ## Stack
 
 React 19 · Next.js 15 (App Router) · TypeScript · Tailwind CSS v4 ·
-`@dnd-kit` for drag and drop · `docx` for client-side document generation.
+Supabase (PostgreSQL, Auth, Storage) · `@dnd-kit` for drag and drop ·
+`docx` for client-side document generation.
+
+Data access is layered: `lib/supabase/` holds the clients, `lib/services/`
+holds the queries and the row/domain mapping, and `lib/store.tsx` is the only
+thing components talk to. No component issues a Supabase query directly.
 
 ## Routes
 
@@ -207,11 +230,16 @@ components/
   resumes/FilterPanel.tsx  the list's filter popover
 lib/
   types.ts                 domain model
-  store.tsx                in-memory store, master → resume cloning
-  seed.ts / seed-masters.ts  sample data
+  store.tsx                app store over Supabase, master → resume cloning
+  supabase/                browser / server / service-role clients, row types
+  services/                queries, row↔domain mapping, error translation
+  seed.ts / seed-masters.ts  starter data, loaded by /api/admin/seed
   docx.ts                  client-side .docx generation
   utils.ts                 dates, experience, filters, dedup helpers
+middleware.ts              session refresh + the sign-in gate
+supabase/migrations/       the schema, as migrations
 tests/ui-verify.mjs        Playwright walk-through
+tests/e2e-supabase.mjs     persistence test, asserted against PostgreSQL
 ```
 
 ## Sample data
@@ -238,4 +266,6 @@ The other ten resumes still reference **Corporate Resume v2**, which the v3
 upload superseded. Open any of them to see the version notice: they keep
 rendering and downloading on the version they were approved under.
 
-Add, edit and delete freely. A refresh puts it all back.
+Add, edit and delete freely — it is all in PostgreSQL now, so a refresh keeps
+your changes. To get back to this starting point, clear the tables and press
+**Load starter data** again.

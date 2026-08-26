@@ -5,11 +5,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import type { Resume, SectionKey } from "@/lib/types";
 import { useStore, blankResume } from "@/lib/store";
-import { avatarTint, cx, experienceText, initials } from "@/lib/utils";
+import { avatarTint, cx, experienceText, initials, uid } from "@/lib/utils";
+import { describeError } from "@/lib/services/errors";
 import { downloadResumeDocx } from "@/lib/docx";
 import { PageHeader } from "@/components/shell/AppShell";
 import { Button, Modal, StatusPill } from "@/components/ui/Primitives";
-import { IconDownload, IconCheck, IconInfo } from "@/components/ui/Icon";
+import { IconDownload, IconCheck, IconInfo, IconAlert } from "@/components/ui/Icon";
 import { BUILDER_STEPS, Stepper } from "./Stepper";
 import { StepBasic } from "./StepBasic";
 import { StepSkills } from "./StepSkills";
@@ -22,7 +23,7 @@ type TouchKey = SectionKey;
 
 export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
   const router = useRouter();
-  const { getResume, createResume, saveResume, clients, templates, activeTemplate, notify } =
+  const { getResume, fetchResume, persistResume, clients, templates, activeTemplate, notify } =
     useStore();
 
   const existing = resumeId ? getResume(resumeId) : undefined;
@@ -38,14 +39,49 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
   const [furthest, setFurthest] = useState(existing ? BUILDER_STEPS.length : 1);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [dirty, setDirty] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>("clean");
   const [echo, setEcho] = useState<EchoSignal | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [notFound, setNotFound] = useState(false);
   const nonce = useRef(0);
   const echoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Bumped on every edit, so a save that finishes after further typing
+      does not report "Saved" for content the database has not seen. */
+  const editSeq = useRef(0);
+  const savingRef = useRef(false);
+  const lookedUp = useRef(false);
+  /* Mirrors `dirty` synchronously. The unload guard reads this instead of
+     state, because a save that ends in navigation clears the flag and calls
+     router.push in the same tick — a re-render has not happened yet, so a
+     state-driven guard would still be armed and could block the navigation. */
+  const dirtyRef = useRef(false);
 
-  // An edited resume that vanished (deleted in another tab of this session).
-  const missing = Boolean(resumeId && !existing);
+  const markDirty = useCallback((value: boolean) => {
+    dirtyRef.current = value;
+    setDirty(value);
+  }, []);
+
+  /* An id this tab has not loaded (opened straight from a link, or created in
+     another browser) is fetched from Postgres before deciding it is missing. */
+  useEffect(() => {
+    if (!resumeId || existing || lookedUp.current) return;
+    lookedUp.current = true;
+    void fetchResume(resumeId)
+      .then((found) => {
+        if (found) {
+          setDraft(structuredClone(found));
+          // An existing resume is fully navigable, not a fresh wizard.
+          setFurthest(BUILDER_STEPS.length);
+        } else {
+          setNotFound(true);
+        }
+      })
+      .catch(() => setNotFound(true));
+  }, [resumeId, existing, fetchResume]);
+
+  const hydrating = Boolean(resumeId) && !existing && !notFound;
+  const missing = notFound;
 
   const template =
     templates.find((t) => t.id === draft.templateId) ?? activeTemplate();
@@ -70,7 +106,9 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
   const patch = useCallback(
     (p: Partial<Resume>) => {
       setDraft((d) => ({ ...d, ...p }));
-      setDirty(true);
+      markDirty(true);
+      editSeq.current += 1;
+      setSaveState("dirty");
       // Infer which document section the edit landed in.
       const keys = Object.keys(p);
       const map: Record<string, TouchKey> = {
@@ -85,7 +123,7 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
       const hit = keys.map((k) => map[k]).find(Boolean);
       fireEcho(hit ?? "employee");
     },
-    [fireEcho],
+    [fireEcho, markDirty],
   );
 
   /* ---------------- validation ---------------- */
@@ -137,37 +175,80 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
 
   /* ---------------- persistence ---------------- */
 
-  function persist(status: Resume["status"] | null, message: string): Resume | null {
+  /** Writes the resume to Postgres and waits for the answer, so "Saved" is
+      only ever shown for content the database has actually accepted.
+      `message` is null for autosave, which reports through the status pill
+      instead of a toast. */
+  async function persist(
+    status: Resume["status"] | null,
+    message: string | null,
+    opts: { silent?: boolean } = {},
+  ): Promise<Resume | null> {
     if (!validateStep(1)) {
-      setStep(1);
-      notify("danger", "Cannot save yet", "Employee, client, designation and experience are required.");
+      if (!opts.silent) {
+        setStep(1);
+        notify(
+          "danger",
+          "Cannot save yet",
+          "Employee, client, designation and experience are required.",
+        );
+      }
       return null;
     }
-    const payload: Resume = { ...draft, status: status ?? draft.status };
-    let saved: Resume;
-    if (payload.id) {
-      saveResume(payload);
-      saved = payload;
-    } else {
-      saved = createResume(payload);
-      setDraft(saved);
+
+    const now = new Date().toISOString();
+    const payload: Resume = {
+      ...draft,
+      // A new resume gets its id here; the same call then creates or updates.
+      id: draft.id || uid("rs"),
+      status: status ?? draft.status,
+      createdAt: draft.createdAt || now,
+      updatedAt: now,
+    };
+
+    const seqAtSave = editSeq.current;
+    savingRef.current = true;
+    setSaveState("saving");
+    try {
+      const saved = await persistResume(payload);
+      // Merge only the server-owned fields: the recruiter may have typed
+      // while the request was in flight.
+      setDraft((d) => ({
+        ...d,
+        id: saved.id,
+        status: saved.status,
+        createdAt: saved.createdAt,
+        updatedAt: saved.updatedAt,
+      }));
+      if (editSeq.current === seqAtSave) {
+        markDirty(false);
+        setSaveState("saved");
+      } else {
+        setSaveState("dirty");
+      }
+      if (message) notify("success", message, `${saved.employeeName} — ${saved.designation}`);
+      return saved;
+    } catch (error) {
+      setSaveState("failed");
+      const described = describeError(error, "Save resume");
+      notify("danger", described.title, described.detail);
+      return null;
+    } finally {
+      savingRef.current = false;
     }
-    setDirty(false);
-    notify("success", message, `${saved.employeeName} — ${saved.designation}`);
-    return saved;
   }
 
   function saveDraft() {
-    persist("Draft", "Draft saved");
+    void persist("Draft", "Draft saved");
   }
 
-  function saveResumeAndExit() {
-    const saved = persist(draft.status === "Draft" ? "Ready" : draft.status, "Resume saved");
+  async function saveResumeAndExit() {
+    const saved = await persist(draft.status === "Draft" ? "Ready" : draft.status, "Resume saved");
     if (saved) router.push(`/resumes/${saved.id}/view`);
   }
 
   async function download() {
-    const saved = persist(null, "Resume saved");
+    const saved = await persist(null, "Resume saved");
     if (!saved) return;
     setDownloading(true);
     try {
@@ -189,17 +270,34 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
     else router.push("/resumes");
   }
 
+  /* ---------------- autosave ---------------- */
+
+  /* Once a resume exists in the database, edits are written back on a 1.5s
+     idle debounce — never per keystroke. The explicit Save buttons are
+     untouched; this only removes the risk of losing work between them.
+     A resume that has never been saved is left alone: the first write is
+     the recruiter's decision, and it needs the required fields anyway. */
+  useEffect(() => {
+    if (!dirty || !draft.id || savingRef.current) return;
+    const timer = setTimeout(() => {
+      if (savingRef.current) return;
+      void persist(null, null, { silent: true });
+    }, 1500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirty, draft]);
+
   /* ---------------- warn on unload while dirty ---------------- */
 
   useEffect(() => {
-    if (!dirty) return;
     const handler = (e: BeforeUnloadEvent) => {
+      if (!dirtyRef.current) return;
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [dirty]);
+  }, []);
 
   const summary = useMemo(() => {
     const points = draft.summaryBlocks.length;
@@ -216,6 +314,23 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
     };
   }, [draft]);
 
+  if (hydrating) {
+    return (
+      <>
+        <PageHeader title="Edit resume" backHref="/resumes" />
+        <div className="flex min-h-[50vh] items-center justify-center px-5">
+          <div className="flex flex-col items-center gap-3">
+            <span
+              className="size-7 animate-spin rounded-full border-2 border-line border-t-brand-600"
+              aria-hidden="true"
+            />
+            <p className="text-sm text-ink-500">Loading this resume…</p>
+          </div>
+        </div>
+      </>
+    );
+  }
+
   if (missing) {
     return (
       <>
@@ -223,8 +338,8 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
         <div className="px-5 py-16">
           <div className="mx-auto max-w-md text-center">
             <p className="text-sm text-ink-600">
-              This resume is no longer in the session. It may have been deleted, or the page was
-              refreshed after it was created.
+              No resume with this id exists in the database. It may have been deleted by someone
+              else, or the link may be out of date.
             </p>
             <Link
               href="/resumes"
@@ -252,12 +367,7 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
         backHref="/resumes"
         actions={
           <>
-            {dirty && (
-              <span className="animate-fade hidden items-center gap-1.5 rounded-full bg-warn-bg px-2.5 py-1 text-xs font-medium text-warn-fg sm:inline-flex">
-                <span className="size-1.5 rounded-full bg-warn-fg" aria-hidden="true" />
-                Unsaved changes
-              </span>
-            )}
+            <SaveStatus state={saveState} onRetry={() => void persist(null, "Resume saved")} />
             <Button onClick={handleCancel}>Cancel</Button>
             <Button onClick={saveDraft}>Save as draft</Button>
             {!isLastStep && (
@@ -394,7 +504,7 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
               tone="danger"
               data-autofocus
               onClick={() => {
-                setDirty(false);
+                markDirty(false);
                 router.push("/resumes");
               }}
             >
@@ -404,6 +514,58 @@ export function ResumeBuilder({ resumeId }: { resumeId?: string }) {
         }
       />
     </>
+  );
+}
+
+/** What the last write to Postgres did. Replaces the old "unsaved changes"
+    hint, which could only ever describe local state. */
+type SaveState = "clean" | "dirty" | "saving" | "saved" | "failed";
+
+function SaveStatus({ state, onRetry }: { state: SaveState; onRetry: () => void }) {
+  if (state === "clean") return null;
+
+  if (state === "failed") {
+    return (
+      <span className="animate-fade inline-flex items-center gap-2 rounded-full bg-danger-soft px-2.5 py-1 text-xs font-medium text-danger">
+        <IconAlert size={13} className="shrink-0" />
+        Save failed
+        <button
+          type="button"
+          onClick={onRetry}
+          className="rounded-full bg-white/70 px-2 py-0.5 font-semibold text-danger hover:bg-white"
+        >
+          Retry
+        </button>
+      </span>
+    );
+  }
+
+  const look = {
+    dirty: { className: "bg-warn-bg text-warn-fg", label: "Unsaved changes" },
+    saving: { className: "bg-brand-50 text-brand-700", label: "Saving…" },
+    saved: { className: "bg-success-bg text-success-fg", label: "Saved" },
+  }[state];
+
+  return (
+    <span
+      className={cx(
+        "animate-fade hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium sm:inline-flex",
+        look.className,
+      )}
+      aria-live="polite"
+    >
+      {state === "saving" ? (
+        <span
+          className="size-2.5 animate-spin rounded-full border border-current border-t-transparent"
+          aria-hidden="true"
+        />
+      ) : state === "saved" ? (
+        <IconCheck size={13} className="shrink-0" />
+      ) : (
+        <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+      )}
+      {look.label}
+    </span>
   );
 }
 

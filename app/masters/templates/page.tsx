@@ -79,6 +79,8 @@ export default function TemplateMasterPage() {
       fileName: form.file.name,
       fileSize: form.file.size,
       layout: form.layout,
+      // The document itself goes to Supabase Storage, not into Postgres.
+      file: form.file,
     });
     notify(
       "success",

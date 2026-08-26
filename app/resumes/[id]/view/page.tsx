@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { use, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { PageHeader } from "@/components/shell/AppShell";
 import { Button, Modal, StatusPill } from "@/components/ui/Primitives";
@@ -23,11 +23,43 @@ const PAGE_WIDTH_PX = 816;
 export default function ViewResumePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
-  const { getResume, templates, clients, activeTemplate, deleteResume, notify } = useStore();
+  const { getResume, fetchResume, templates, clients, activeTemplate, deleteResume, notify } =
+    useStore();
 
   const resume = getResume(id);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const lookedUp = useRef(false);
+
+  /* Opened from a link this tab never loaded: ask Postgres before deciding
+     the resume does not exist. */
+  useEffect(() => {
+    if (resume || lookedUp.current) return;
+    lookedUp.current = true;
+    void fetchResume(id)
+      .then((found) => {
+        if (!found) setNotFound(true);
+      })
+      .catch(() => setNotFound(true));
+  }, [resume, id, fetchResume]);
+
+  if (!resume && !notFound) {
+    return (
+      <>
+        <PageHeader title="Resume" backHref="/resumes" />
+        <div className="flex min-h-[50vh] items-center justify-center px-5">
+          <div className="flex flex-col items-center gap-3">
+            <span
+              className="size-7 animate-spin rounded-full border-2 border-line border-t-brand-600"
+              aria-hidden="true"
+            />
+            <p className="text-sm text-ink-500">Loading this resume…</p>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   if (!resume) {
     return (
@@ -36,7 +68,8 @@ export default function ViewResumePage({ params }: { params: Promise<{ id: strin
         <div className="px-5 py-16">
           <div className="mx-auto max-w-md text-center">
             <p className="text-sm text-ink-600">
-              This resume is not in the current session. Prototype data resets on refresh.
+              No resume with this id exists in the database. It may have been deleted by someone
+              else, or the link may be out of date.
             </p>
             <Link
               href="/resumes"

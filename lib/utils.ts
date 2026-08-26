@@ -1,10 +1,16 @@
 import type { ID } from "./types";
 
 let seq = 0;
-/** Deterministic-enough id generator. In-memory only. */
+/** Prefixed id generator. These values are primary keys in Postgres, so the
+    random part is drawn from crypto when available — two browsers creating a
+    record at the same moment must not be able to collide. */
 export function uid(prefix = "id"): ID {
   seq += 1;
-  return `${prefix}_${seq.toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 9) + Math.random().toString(36).slice(2, 7);
+  return `${prefix}_${seq.toString(36)}${rand}`;
 }
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
