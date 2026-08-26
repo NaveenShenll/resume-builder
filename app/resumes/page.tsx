@@ -523,7 +523,13 @@ function ResumeRowActions({
       >
         <IconMoreVertical size={16} />
       </IconButton>
-      <Popover open={open} onClose={() => onToggle(false)} align="right" className="!right-2 w-36">
+      <Popover
+        open={open}
+        onClose={() => onToggle(false)}
+        align="right"
+        strategy="fixed"
+        className="w-36"
+      >
         <div className="flex flex-col py-1">
           <Link
             href={`/resumes/${resume.id}/view`}

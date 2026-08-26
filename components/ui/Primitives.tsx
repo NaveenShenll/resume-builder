@@ -2,16 +2,20 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type CSSProperties,
   type InputHTMLAttributes,
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from "react";
+import { createPortal } from "react-dom";
 import { cx } from "@/lib/utils";
 import {
   IconCheck,
@@ -686,14 +690,32 @@ export function Popover({
   children,
   className,
   align = "left",
+  strategy = "absolute",
 }: {
   open: boolean;
   onClose: () => void;
   children: ReactNode;
   className?: string;
   align?: "left" | "right";
+  /** `fixed` positions the panel against the viewport instead of the parent,
+      so it escapes any scrolling ancestor that would otherwise clip it.
+      Use it inside `overflow-*` containers — a table wrapper, for instance.
+      Panels sized with `w-full` must stay `absolute`. */
+  strategy?: "absolute" | "fixed";
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  /** Stays in the normal tree when the panel is portalled, purely so the
+      trigger's position can still be measured. */
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  /** Measured placement. Null until the panel has been measured. */
+  const [placement, setPlacement] = useState<CSSProperties | null>(null);
+  /** Absolute panels flip by swapping the anchoring edge, not coordinates. */
+  const [flipUp, setFlipUp] = useState(false);
+  /** document.body only exists on the client. */
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
+  const fixed = strategy === "fixed";
 
   useEffect(() => {
     if (!open) return;
@@ -711,19 +733,98 @@ export function Popover({
     };
   }, [open, onClose]);
 
+  /* Reset between openings so a panel measured at the bottom of the list does
+     not open upwards next time it is used near the top. */
+  useEffect(() => {
+    if (!open) {
+      setPlacement(null);
+      setFlipUp(false);
+    }
+  }, [open]);
+
+  const place = useCallback(() => {
+    const panel = ref.current;
+    // A portalled panel's parent is <body>, so the anchor comes from the
+    // marker left behind in the original position.
+    const anchor = fixed ? anchorRef.current?.parentElement : panel?.parentElement;
+    if (!panel || !anchor) return;
+
+    const a = anchor.getBoundingClientRect();
+    const h = panel.offsetHeight;
+    const w = panel.offsetWidth;
+    const GAP = 8;
+    const EDGE = 8;
+
+    // Flip up only when below does not fit AND above actually does. Flipping
+    // a tall panel into a shorter gap would just clip the other end instead.
+    const below = window.innerHeight - a.bottom;
+    const above = a.top;
+    const up = below < h + GAP && above >= h + GAP;
+
+    if (!fixed) {
+      setFlipUp(up);
+      return;
+    }
+
+    const next: CSSProperties = {
+      position: "fixed",
+      top: up
+        ? Math.max(EDGE, a.top - h - GAP)
+        : Math.min(a.bottom + GAP, window.innerHeight - h - EDGE),
+    };
+    // Keep the panel inside the viewport horizontally as well.
+    next.left =
+      align === "right"
+        ? Math.max(EDGE, Math.min(a.right - w, window.innerWidth - w - EDGE))
+        : Math.max(EDGE, Math.min(a.left, window.innerWidth - w - EDGE));
+    setPlacement(next);
+  }, [align, fixed]);
+
+  /* Measured before paint, so the panel never appears in the wrong spot.
+     `capture` catches scrolling of any ancestor, not just the window. */
+  useLayoutEffect(() => {
+    if (!open) return;
+    place();
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", place);
+    return () => {
+      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("resize", place);
+    };
+  }, [open, place, mounted]);
+
   if (!open) return null;
 
-  return (
+  const panel = (
     <div
       ref={ref}
+      // Parked off-screen for the single unmeasured frame, so nothing flashes
+      // at the wrong position.
+      style={fixed ? (placement ?? { position: "fixed", top: -9999, left: -9999 }) : undefined}
       className={cx(
-        "animate-slide-up absolute top-[calc(100%+8px)] z-40 rounded-[8px] border border-line bg-white shadow-pop",
-        align === "right" ? "right-0" : "left-0",
+        "animate-slide-up rounded-[8px] border border-line bg-white shadow-pop",
+        fixed ? "z-[60]" : "absolute z-40",
+        !fixed && (flipUp ? "bottom-[calc(100%+8px)]" : "top-[calc(100%+8px)]"),
+        !fixed && (align === "right" ? "right-0" : "left-0"),
         className,
       )}
     >
       {children}
     </div>
+  );
+
+  if (!fixed) return panel;
+
+  /* Portalled to <body> on purpose. `position: fixed` resolves against the
+     nearest ancestor with a transform, filter or containment — a table row
+     picks up an identity transform from its utility classes, which was
+     shifting this panel by the row's offset. Escaping the tree removes that
+     class of bug entirely, along with any overflow clipping. */
+  return (
+    <>
+      <span ref={anchorRef} aria-hidden="true" className="hidden" />
+      {mounted ? createPortal(panel, document.body) : null}
+    </>
   );
 }
 
