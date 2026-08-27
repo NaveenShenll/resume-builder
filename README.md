@@ -18,9 +18,9 @@ cp .env.local.example .env.local   # then fill in the three Supabase values
 npm run dev                        # http://localhost:3000
 ```
 
-Sign in at `/login`. When `NEXT_PUBLIC_DEMO_EMAIL` and
-`NEXT_PUBLIC_DEMO_PASSWORD` are set, that screen shows and pre-fills the
-workspace credentials, so signing in is one click. While the database is empty the app offers
+Sign in at `/login`. Setting `NEXT_PUBLIC_DEMO_EMAIL` pre-fills the email
+field; the password is never exposed to the browser and always has to be
+typed. While the database is empty the app offers
 **Load starter data**, which seeds the sample master records from `lib/seed.ts`.
 
 Other scripts:

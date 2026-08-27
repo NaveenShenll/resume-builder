@@ -25,10 +25,10 @@ above and run them. They are idempotent, so re-running is safe.
 
 1. Copy `.env.local.example` to `.env.local` and fill in the three values from
    **Project Settings → API**.
-2. `npm run dev` and open the app. There is a single workspace account; set
-   `NEXT_PUBLIC_DEMO_EMAIL` and `NEXT_PUBLIC_DEMO_PASSWORD` in `.env.local` and
-   the sign-in screen shows and pre-fills them. The password is deliberately
-   NOT in this repository, which is public.
+2. `npm run dev` and open the app. There is a single workspace account. Set
+   `NEXT_PUBLIC_DEMO_EMAIL` to pre-fill the email field; the password is never
+   given to the browser (a NEXT_PUBLIC_ value ends up in the JS bundle) and is
+   not in this repository, which is public.
 3. Sign in. The app offers **Load starter data** while the database is empty —
    that calls `POST /api/admin/seed` (first run only — it refuses once the
    database has content), which upserts the sample employees,
@@ -49,10 +49,11 @@ so the one provisioned account is the only way in. To add more accounts, use
 people register themselves again, re-enable sign-ups in Supabase *and* set
 `NEXT_PUBLIC_ALLOW_SIGNUP=true`.
 
-Because the credentials are printed on the sign-in screen, anyone who can
-reach the deployed URL can sign in and edit everything. That is deliberate for
-an internal tool; it is not a substitute for access control if the data ever
-becomes sensitive.
+The sign-in screen does not reveal the password, so reaching the URL is not
+enough on its own. Anyone who *has* the password can still read and edit
+everything, since the whole team shares one account — give people their own
+accounts (**Authentication → Users → Add user**, *Auto Confirm User* ticked)
+once you need to know who changed what, or revoke one person's access.
 
 The `service_role` key is used in exactly one place — `app/api/admin/seed/route.ts`,
 which runs server-side and checks for a session first. It is never sent to the browser.

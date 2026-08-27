@@ -8,8 +8,6 @@ import { Button, Field, Input } from "@/components/ui/Primitives";
 import {
   BrandMark,
   IconAlert,
-  IconCheck,
-  IconCopy,
   IconEye,
   IconEyeOff,
   IconInfo,
@@ -27,27 +25,20 @@ import {
    account. Self-service sign-up is disabled in Supabase, so there
    is no second door.
 
-   The credentials are printed on the panel on purpose: this is an
-   internal tool and nobody should have to look them up. It also
-   means anyone who can reach this page can sign in — an accepted
-   trade-off, not an oversight.
+   The password is deliberately NOT available to this component. A
+   NEXT_PUBLIC_ value is compiled into the JavaScript bundle, so
+   putting the password there would publish it to anyone who opens
+   the page source — hiding the field would have been cosmetic. The
+   password now lives only in Supabase (as a hash) and in whatever
+   your team uses to share it, so a leaked URL is no longer a leaked
+   database.
 
-   They come from the environment rather than from this file, because
-   the repository is public and a password committed to a public repo
-   is published permanently, whereas an environment variable is only
-   visible to whoever can already see the deployed page. Set them in
-   .env.local for local work and in the hosting provider for deploys;
-   with neither set, the panel simply does not render.
+   The email address is not a secret, so it can still be pre-filled
+   as a convenience when NEXT_PUBLIC_DEMO_EMAIL is set.
    ============================================================ */
 
-/** The single account provisioned in Supabase Auth. */
-const ACCOUNT = {
-  email: process.env.NEXT_PUBLIC_DEMO_EMAIL ?? "",
-  password: process.env.NEXT_PUBLIC_DEMO_PASSWORD ?? "",
-};
-
-/** Only prefill and advertise the account when both values are configured. */
-const SHOW_CREDENTIALS = Boolean(ACCOUNT.email && ACCOUNT.password);
+/** Pre-fills the email field only. Never the password. */
+const KNOWN_EMAIL = process.env.NEXT_PUBLIC_DEMO_EMAIL ?? "";
 
 export default function LoginPage() {
   return (
@@ -62,23 +53,11 @@ function LoginScreen() {
   const params = useSearchParams();
   const next = params.get("next") || "/resumes";
 
-  const [email, setEmail] = useState(ACCOUNT.email);
-  const [password, setPassword] = useState(ACCOUNT.password);
+  const [email, setEmail] = useState(KNOWN_EMAIL);
+  const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"email" | "password" | null>(null);
-
-  async function copy(what: "email" | "password") {
-    try {
-      await navigator.clipboard.writeText(what === "email" ? ACCOUNT.email : ACCOUNT.password);
-      setCopied(what);
-      setTimeout(() => setCopied(null), 1600);
-    } catch {
-      // Clipboard blocked (insecure origin, or permission denied). The value is
-      // on screen anyway, so there is nothing to recover from.
-    }
-  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -110,7 +89,7 @@ function LoginScreen() {
         /invalid login credentials/i.test(message)
           ? "That email and password do not match the workspace account."
           : /signups not allowed/i.test(message)
-            ? "This workspace does not accept new accounts. Use the credentials shown below."
+            ? "This workspace does not accept new accounts."
             : message,
       );
     } finally {
@@ -181,6 +160,7 @@ function LoginScreen() {
                     id="password"
                     type={reveal ? "text" : "password"}
                     autoComplete="current-password"
+                    autoFocus
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
@@ -212,37 +192,12 @@ function LoginScreen() {
               </Button>
             </form>
 
-            {/* ---------- The credentials, on the page by request ---------- */}
-            {SHOW_CREDENTIALS && (
-            <div className="mt-6 rounded-[8px] border border-brand-100 bg-brand-50 p-4">
-              <p className="flex items-center gap-1.5 font-display text-[12px] font-semibold uppercase tracking-wide text-brand-700">
-                <IconInfo size={13} className="shrink-0" />
-                Workspace credentials
-              </p>
-              <dl className="mt-3 grid gap-2">
-                <Credential
-                  label="Email"
-                  value={ACCOUNT.email}
-                  copied={copied === "email"}
-                  onCopy={() => void copy("email")}
-                />
-                <Credential
-                  label="Password"
-                  value={ACCOUNT.password}
-                  copied={copied === "password"}
-                  onCopy={() => void copy("password")}
-                />
-              </dl>
-              <p className="mt-3 text-[12px] leading-relaxed text-brand-800">
-                Already filled in — just press Sign in. This account can create, edit and delete
-                every resume and master record.
-              </p>
-            </div>
-            )}
-
-            <p className="mt-4 text-center text-[12px] leading-relaxed text-ink-500">
-              New accounts are disabled. Everyone shares this one workspace, and signed-out
-              visitors cannot read any of the data.
+            <p className="mt-6 flex items-start gap-2 rounded-[8px] border border-line bg-canvas px-3.5 py-3 text-[12px] leading-relaxed text-ink-600">
+              <IconInfo size={14} className="mt-0.5 shrink-0 text-ink-400" />
+              <span>
+                Ask your administrator for the workspace password. New accounts are disabled, and
+                signed-out visitors cannot read any of the data.
+              </span>
             </p>
           </div>
         </section>
@@ -270,32 +225,5 @@ function Feature({
         <p className="mt-0.5 text-[13px] leading-relaxed text-ink-600">{detail}</p>
       </div>
     </li>
-  );
-}
-
-function Credential({
-  label,
-  value,
-  copied,
-  onCopy,
-}: {
-  label: string;
-  value: string;
-  copied: boolean;
-  onCopy: () => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 rounded-[6px] border border-brand-100 bg-white px-2.5 py-1.5">
-      <dt className="w-[62px] shrink-0 text-[12px] font-medium text-ink-500">{label}</dt>
-      <dd className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink-900">{value}</dd>
-      <button
-        type="button"
-        onClick={onCopy}
-        aria-label={`Copy ${label.toLowerCase()}`}
-        className="flex size-7 shrink-0 items-center justify-center rounded-[6px] text-ink-500 hover:bg-brand-50 hover:text-brand-700"
-      >
-        {copied ? <IconCheck size={14} className="text-success-fg" /> : <IconCopy size={14} />}
-      </button>
-    </div>
   );
 }
